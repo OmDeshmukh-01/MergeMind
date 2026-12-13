@@ -2,77 +2,109 @@ import { useEffect, useState, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import {
-  ArrowLeft, GitMerge, GitBranch, AlertTriangle, CheckCircle2,
-  Clock, Loader2, Zap, MessageSquare, ExternalLink, ChevronDown,
-  ChevronRight, FileCode2, GitCommit, Plus, Minus, RefreshCw,
-  ShieldCheck, ShieldAlert, XCircle, Sparkles, Copy, Check,
-  Code, ListChecks, Lock, Wrench
+  ArrowLeft,
+  GitMerge,
+  GitBranch,
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  Loader2,
+  Zap,
+  MessageSquare,
+  ExternalLink,
+  ChevronDown,
+  ChevronRight,
+  FileCode2,
+  GitCommit,
+  RefreshCw,
+  ShieldCheck,
+  ShieldAlert,
+  XCircle,
+  Copy,
+  Check,
+  Code,
+  Lock,
+  Wrench,
 } from 'lucide-react';
+import { ConfirmDialog, useToast } from '../components/ui';
 
 const API = 'http://localhost:8000/api';
 
 export default function PRDetailPage() {
   const { prNumber } = useParams();
   const navigate = useNavigate();
+  const { notify } = useToast();
+
   const repoUrl = localStorage.getItem('mm_repo_url') || '';
+  const projectId = localStorage.getItem('mm_project_id') || '';
 
   const [pr, setPr] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  // UI state
-  const [showDiff, setShowDiff] = useState(false);
-  const [showCommits, setShowCommits] = useState(true);
+  const [showDiff, setShowDiff] = useState(true);
   const [activeTab, setActiveTab] = useState('overview');
-
-  // Action states
   const [analyzing, setAnalyzing] = useState(false);
   const [merging, setMerging] = useState(false);
+  const [confirmMergeOpen, setConfirmMergeOpen] = useState(false);
   const [mergeMsg, setMergeMsg] = useState('');
-  const [actionMsg, setActionMsg] = useState({ type: '', text: '' });
   const [copiedCode, setCopiedCode] = useState(false);
   const [showFullRaw, setShowFullRaw] = useState(false);
-
-  // Comment state
   const [commentText, setCommentText] = useState('');
   const [postingComment, setPostingComment] = useState(false);
 
   const fetchPR = useCallback(async () => {
     try {
-      const res = await axios.get(
-        `${API}/prs/${prNumber}?repo_url=${encodeURIComponent(repoUrl)}`
-      );
+      const headers = {};
+      const storedToken = localStorage.getItem('mm_token');
+      if (storedToken) headers['Authorization'] = `Bearer ${storedToken}`;
+
+      const params = new URLSearchParams();
+      if (repoUrl) params.set('repo_url', repoUrl);
+      if (projectId) params.set('project_id', projectId);
+
+      const res = await axios.get(`${API}/prs/${prNumber}?${params.toString()}`, { headers });
       setPr(res.data);
+      if (res.data.agent_github_comment && !commentText) {
+        setCommentText(res.data.agent_github_comment);
+      }
       setError('');
     } catch (err) {
       setError(err.response?.data?.detail || 'Failed to load PR details.');
     } finally {
       setLoading(false);
     }
-  }, [prNumber, repoUrl]);
+  }, [prNumber, repoUrl, projectId]);
 
   useEffect(() => {
     fetchPR();
   }, [fetchPR]);
 
-  // Poll while analysis is running
   useEffect(() => {
     if (!pr) return;
-    if (pr.agent_status === 'PENDING_APPROVAL' || pr.agent_status === '' || analyzing) {
-      const interval = setInterval(fetchPR, 5000);
+    if (
+      pr.agent_status === 'ANALYZING' ||
+      pr.agent_priority === 'ANALYZING...' ||
+      pr.agent_status === '' ||
+      analyzing
+    ) {
+      const interval = setInterval(fetchPR, 3500);
       return () => clearInterval(interval);
     }
   }, [pr, analyzing, fetchPR]);
 
   const handleAnalyze = async () => {
     setAnalyzing(true);
-    setActionMsg({ type: 'info', text: '🔍 AI Agent verifying PR priority, checking for errors & generating fixes...' });
     try {
-      await axios.post(`${API}/prs/${prNumber}/analyze`, { repo_url: repoUrl, sync: true });
+      await axios.post(`${API}/prs/${prNumber}/analyze`, {
+        repo_url: repoUrl,
+        project_id: projectId,
+        sync: true,
+      });
       await fetchPR();
-      setActionMsg({ type: 'success', text: '✅ Analysis completed! Priority verified and fixes ready on MergeMind platform.' });
+      notify('success', 'Pull request analysis completed.');
     } catch (err) {
-      setActionMsg({ type: 'error', text: err.response?.data?.detail || 'Analysis failed.' });
+      notify('error', err.response?.data?.detail || 'Analysis failed.');
     } finally {
       setAnalyzing(false);
     }
@@ -82,59 +114,25 @@ export default function PRDetailPage() {
     if (!codeText) return;
     navigator.clipboard.writeText(codeText);
     setCopiedCode(true);
+    notify('success', 'Suggested fix copied to clipboard.');
     setTimeout(() => setCopiedCode(false), 2000);
   };
 
   const getIssues = () => {
-    if (Array.isArray(pr?.agent_issues) && pr.agent_issues.length > 0) {
-      return pr.agent_issues;
-    }
-    if (pr?.agent_has_errors && pr?.agent_fix) {
-      const lines = pr.agent_fix.split('\n');
-      const detected = lines.filter(l =>
-        /^(?:\*|-|\d+\.)\s+(?:issue|bug|error|problem|missing|incomplete|flaw|warning)/i.test(l.trim()) ||
-        l.toLowerCase().includes('problem:') || l.toLowerCase().includes('issue:')
-      );
-      if (detected.length > 0) {
-        return detected.map(l => l.replace(/^(?:\*|-|\d+\.)\s+/, '').trim());
-      }
-    }
+    if (Array.isArray(pr?.agent_issues) && pr.agent_issues.length > 0) return pr.agent_issues;
     return [];
   };
 
   const getFixSteps = () => {
-    if (Array.isArray(pr?.agent_fix_steps) && pr.agent_fix_steps.length > 0) {
-      return pr.agent_fix_steps;
-    }
-    if (pr?.agent_fix) {
-      const lines = pr.agent_fix.split('\n');
-      const steps = [];
-      let inCode = false;
-      for (const raw of lines) {
-        const line = raw.trim();
-        if (line.startsWith('```')) {
-          inCode = !inCode;
-          continue;
-        }
-        if (inCode) continue;
-        if (/^(?:\d+[\.\)]\s+|[-*•]\s+)/.test(line) && line.length > 6) {
-          steps.push(line.replace(/^(?:\d+[\.\)]\s+|[-*•]\s+)/, '').trim());
-        }
-      }
-      if (steps.length > 0) return steps;
-    }
+    if (Array.isArray(pr?.agent_fix_steps) && pr.agent_fix_steps.length > 0) return pr.agent_fix_steps;
     return [];
   };
 
   const getFixCode = () => {
-    if (pr?.agent_fix_code && pr.agent_fix_code.trim()) {
-      return pr.agent_fix_code.trim();
-    }
+    if (pr?.agent_fix_code?.trim()) return pr.agent_fix_code.trim();
     if (pr?.agent_fix) {
       const match = pr.agent_fix.match(/```(?:[a-zA-Z0-9_-]*\n)?([\s\S]*?)```/);
-      if (match && match[1]) {
-        return match[1].trim();
-      }
+      if (match?.[1]) return match[1].trim();
     }
     return '';
   };
@@ -143,36 +141,33 @@ export default function PRDetailPage() {
     const issues = getIssues();
     const steps = getFixSteps();
     const code = getFixCode();
-
     let text = `### MergeMind PR Review & Suggested Fixes\n\n`;
     if (issues.length > 0) {
-      text += `**Issues Detected:**\n` + issues.map(i => `- ${i}`).join('\n') + `\n\n`;
+      text += `**Issues Detected:**\n` + issues.map((i) => `- ${i}`).join('\n') + `\n\n`;
     }
     if (steps.length > 0) {
-      text += `**What Fixes To Apply:**\n` + steps.map((s, idx) => `${idx + 1}. ${s}`).join('\n') + `\n\n`;
+      text += `**Recommended Steps:**\n` + steps.map((s, idx) => `${idx + 1}. ${s}`).join('\n') + `\n\n`;
     }
     if (code) {
       text += `**Suggested Code Fix:**\n\`\`\`\n${code}\n\`\`\`\n\n`;
-    } else if (pr?.agent_fix) {
-      text += `**Fix Details:**\n${pr.agent_fix}\n`;
     }
     setCommentText(text.trim());
-    const el = document.getElementById('comment-box-area');
-    if (el) el.scrollIntoView({ behavior: 'smooth' });
+    document.getElementById('comment-box-area')?.scrollIntoView({ behavior: 'smooth' });
   };
 
   const handleMerge = async () => {
     setMerging(true);
-    setActionMsg({ type: '', text: '' });
     try {
       const res = await axios.post(`${API}/prs/${prNumber}/merge`, {
         repo_url: repoUrl,
+        project_id: projectId,
         commit_message: mergeMsg || `Merged PR #${prNumber} via MergeMind`,
       });
-      setActionMsg({ type: 'success', text: `✅ PR merged successfully! Commit: ${res.data.sha}` });
+      notify('success', `PR merged successfully (${res.data.sha?.slice(0, 7)}).`);
+      setConfirmMergeOpen(false);
       fetchPR();
     } catch (err) {
-      setActionMsg({ type: 'error', text: err.response?.data?.detail || 'Merge failed.' });
+      notify('error', err.response?.data?.detail || 'Merge failed.');
     } finally {
       setMerging(false);
     }
@@ -184,12 +179,13 @@ export default function PRDetailPage() {
     try {
       await axios.post(`${API}/prs/${prNumber}/comment`, {
         repo_url: repoUrl,
+        project_id: projectId,
         comment: commentText,
       });
-      setActionMsg({ type: 'success', text: '💬 Comment posted to GitHub successfully!' });
+      notify('success', 'Comment posted to GitHub.');
       setCommentText('');
     } catch (err) {
-      setActionMsg({ type: 'error', text: err.response?.data?.detail || 'Failed to post comment.' });
+      notify('error', err.response?.data?.detail || 'Failed to post comment.');
     } finally {
       setPostingComment(false);
     }
@@ -197,10 +193,10 @@ export default function PRDetailPage() {
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center h-full min-h-[400px]">
-        <div className="flex flex-col items-center gap-4">
-          <Loader2 className="w-10 h-10 text-indigo-500 animate-spin" />
-          <p className="text-gray-500 dark:text-gray-400">Loading PR details…</p>
+      <div className="flex items-center justify-center min-h-[400px]">
+        <div className="flex flex-col items-center gap-3">
+          <Loader2 className="w-6 h-6 text-[#111111] animate-spin" />
+          <p className="text-xs text-[#6B7280]">Loading pull request...</p>
         </div>
       </div>
     );
@@ -208,13 +204,17 @@ export default function PRDetailPage() {
 
   if (error) {
     return (
-      <div className="p-8 lg:p-12">
-        <button onClick={() => navigate(-1)} className="flex items-center gap-2 text-gray-500 hover:text-gray-900 dark:hover:text-white mb-8 transition-colors">
-          <ArrowLeft className="w-4 h-4" /> Back
+      <div className="p-6 sm:p-10 max-w-4xl mx-auto">
+        <button
+          type="button"
+          onClick={() => navigate('/dashboard/all-prs')}
+          className="inline-flex items-center gap-2 text-xs font-medium text-[#6B7280] hover:text-[#111111] mb-6"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" /> Back to Pull Requests
         </button>
-        <div className="bg-red-50 dark:bg-red-900/10 border border-red-200 dark:border-red-800 rounded-2xl p-8 text-center">
-          <XCircle className="w-10 h-10 text-red-500 mx-auto mb-3" />
-          <p className="text-red-700 dark:text-red-400 font-medium">{error}</p>
+        <div className="rounded-xl border border-[#E5E5E5] bg-[#F8F8F8] p-8 text-center">
+          <XCircle className="w-8 h-8 text-[#111111] mx-auto mb-3" />
+          <p className="text-sm font-medium text-[#111111]">{error}</p>
         </div>
       </div>
     );
@@ -223,111 +223,103 @@ export default function PRDetailPage() {
   const isMerged = pr?.status === 'MERGED';
   const isClosed = pr?.status === 'CLOSED';
   const canMerge = !isMerged && !isClosed && pr?.mergeable !== false;
-
-  const statusConfig = {
-    OPEN:   { color: 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400',   dot: 'bg-green-500',   label: 'Open' },
-    MERGED: { color: 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400', dot: 'bg-purple-500', label: 'Merged' },
-    CLOSED: { color: 'bg-gray-100 text-gray-700 dark:bg-gray-700 dark:text-gray-300',            dot: 'bg-gray-500',   label: 'Closed' },
-  };
-  const statusStyle = statusConfig[pr?.status] || statusConfig.OPEN;
-
-  const priorityConfig = {
-    HIGH:   { color: 'bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400', label: 'High Priority' },
-    LOW:    { color: 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400',         label: 'Low Priority' },
-    Normal: { color: 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300',            label: 'Normal' },
-  };
-  const prioStyle = priorityConfig[pr?.agent_priority || 'Normal'] || priorityConfig.Normal;
-
   const tabs = ['overview', 'changes', 'commits', 'analysis'];
 
   return (
-    <div className="p-6 lg:p-10 max-w-5xl mx-auto">
-      {/* Back button */}
+    <div className="p-6 sm:p-8 lg:p-10 max-w-5xl mx-auto space-y-6">
       <button
+        type="button"
         onClick={() => navigate('/dashboard/all-prs')}
-        className="flex items-center gap-2 text-gray-500 hover:text-gray-900 dark:hover:text-white mb-6 transition-colors text-sm font-medium"
+        className="inline-flex items-center gap-2 text-xs font-medium text-[#6B7280] hover:text-[#111111]"
       >
-        <ArrowLeft className="w-4 h-4" /> All Pull Requests
+        <ArrowLeft className="w-3.5 h-3.5" /> All Pull Requests
       </button>
 
-      {/* PR Header */}
-      <div className="mb-6">
-        <div className="flex flex-wrap items-start gap-3 mb-3">
-          <span className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold ${statusStyle.color}`}>
-            <span className={`w-2 h-2 rounded-full ${statusStyle.dot}`} />
-            {statusStyle.label}
+      {/* Header */}
+      <div>
+        <div className="flex flex-wrap items-center gap-2 mb-3">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-[#E5E5E5] bg-[#F8F8F8] text-xs font-medium text-[#111111]">
+            {pr?.status}
           </span>
           {pr?.agent_priority && (
-            <span className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold ${prioStyle.color}`}>
-              {prioStyle.label}
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium ${
+                pr.agent_priority === 'HIGH'
+                  ? 'bg-[#111111] text-white'
+                  : 'border border-[#E5E5E5] bg-white text-[#111111]'
+              }`}
+            >
+              {pr.agent_priority} Priority
             </span>
           )}
           {pr?.agent_has_errors && (
-            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400">
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#111111] text-white text-xs font-medium">
               <AlertTriangle className="w-3 h-3" /> Issues Found
             </span>
           )}
           {pr?.agent_status === 'PENDING_APPROVAL' && !pr?.agent_has_errors && (
-            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400">
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-[#E5E5E5] bg-[#F8F8F8] text-xs font-medium text-[#111111]">
               <Clock className="w-3 h-3" /> Awaiting Approval
             </span>
           )}
         </div>
-        <h1 className="text-2xl font-bold text-gray-900 dark:text-white mb-2">
+
+        <h1 className="text-2xl font-semibold text-[#111111] mb-2">
           #{pr?.pr_number} {pr?.title}
         </h1>
-        <div className="flex flex-wrap items-center gap-4 text-sm text-gray-500 dark:text-gray-400">
-          <span>by <strong className="text-gray-700 dark:text-gray-300">{pr?.author}</strong></span>
-          <span className="flex items-center gap-1">
+
+        <div className="flex flex-wrap items-center gap-4 text-xs text-[#6B7280]">
+          <span>
+            Author: <strong className="text-[#111111]">{pr?.author}</strong>
+          </span>
+          <span className="inline-flex items-center gap-1.5">
             <GitBranch className="w-3.5 h-3.5" />
-            <code className="bg-gray-100 dark:bg-gray-800 px-1.5 py-0.5 rounded text-xs">{pr?.head_branch}</code>
-            → <code className="bg-gray-100 dark:bg-gray-800 px-1.5 py-0.5 rounded text-xs">{pr?.base_branch}</code>
+            <code className="bg-[#F8F8F8] border border-[#E5E5E5] px-1.5 py-0.5 rounded text-[#111111]">
+              {pr?.head_branch}
+            </code>
+            <span>→</span>
+            <code className="bg-[#F8F8F8] border border-[#E5E5E5] px-1.5 py-0.5 rounded text-[#111111]">
+              {pr?.base_branch}
+            </code>
           </span>
           {pr?.github_url && (
-            <a href={pr.github_url} target="_blank" rel="noreferrer" className="flex items-center gap-1 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors">
+            <a
+              href={pr.github_url}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 text-[#111111] hover:underline"
+            >
               <ExternalLink className="w-3.5 h-3.5" /> View on GitHub
             </a>
           )}
         </div>
       </div>
 
-      {/* Stats Row */}
-      <div className="grid grid-cols-3 gap-4 mb-6">
-        <div className="bg-white dark:bg-gray-800 border border-gray-100 dark:border-gray-700 rounded-2xl p-4 text-center">
-          <p className="text-2xl font-bold text-gray-900 dark:text-white">{pr?.changed_files?.length || 0}</p>
-          <p className="text-xs text-gray-500 mt-1">Files Changed</p>
+      {/* Metrics */}
+      <div className="grid grid-cols-3 gap-4">
+        <div className="rounded-xl border border-[#E5E5E5] bg-white p-4 text-center">
+          <p className="text-xl font-semibold text-[#111111]">{pr?.changed_files?.length || 0}</p>
+          <p className="text-xs text-[#6B7280] mt-0.5">Files Changed</p>
         </div>
-        <div className="bg-white dark:bg-gray-800 border border-gray-100 dark:border-gray-700 rounded-2xl p-4 text-center">
-          <p className="text-2xl font-bold text-green-600">+{pr?.additions || 0}</p>
-          <p className="text-xs text-gray-500 mt-1">Additions</p>
+        <div className="rounded-xl border border-[#E5E5E5] bg-white p-4 text-center">
+          <p className="text-xl font-semibold text-[#111111]">+{pr?.additions || 0}</p>
+          <p className="text-xs text-[#6B7280] mt-0.5">Additions</p>
         </div>
-        <div className="bg-white dark:bg-gray-800 border border-gray-100 dark:border-gray-700 rounded-2xl p-4 text-center">
-          <p className="text-2xl font-bold text-red-500">−{pr?.deletions || 0}</p>
-          <p className="text-xs text-gray-500 mt-1">Deletions</p>
+        <div className="rounded-xl border border-[#E5E5E5] bg-white p-4 text-center">
+          <p className="text-xl font-semibold text-[#6B7280]">−{pr?.deletions || 0}</p>
+          <p className="text-xs text-[#6B7280] mt-0.5">Deletions</p>
         </div>
       </div>
 
-      {/* Action message */}
-      {actionMsg.text && (
-        <div className={`mb-6 p-4 rounded-2xl text-sm font-medium border ${
-          actionMsg.type === 'success' ? 'bg-green-50 border-green-200 text-green-700 dark:bg-green-900/10 dark:border-green-800 dark:text-green-400' :
-          actionMsg.type === 'error'   ? 'bg-red-50 border-red-200 text-red-700 dark:bg-red-900/10 dark:border-red-800 dark:text-red-400' :
-                                         'bg-indigo-50 border-indigo-200 text-indigo-700 dark:bg-indigo-900/10 dark:border-indigo-800 dark:text-indigo-400'
-        }`}>
-          {actionMsg.text}
-        </div>
-      )}
-
       {/* Tabs */}
-      <div className="flex gap-1 p-1 bg-gray-100 dark:bg-gray-800 rounded-xl mb-6">
-        {tabs.map(t => (
+      <div className="grid grid-cols-4 gap-1 p-1 bg-[#F8F8F8] border border-[#E5E5E5] rounded-lg">
+        {tabs.map((t) => (
           <button
             key={t}
+            type="button"
             onClick={() => setActiveTab(t)}
-            className={`flex-1 capitalize py-2 px-3 rounded-lg text-sm font-medium transition-all ${
-              activeTab === t
-                ? 'bg-white dark:bg-gray-900 text-gray-900 dark:text-white shadow-sm'
-                : 'text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200'
+            className={`capitalize py-2 px-3 rounded-md text-xs font-medium transition-colors ${
+              activeTab === t ? 'bg-[#111111] text-white' : 'text-[#6B7280] hover:text-[#111111]'
             }`}
           >
             {t}
@@ -335,39 +327,38 @@ export default function PRDetailPage() {
         ))}
       </div>
 
-      {/* ── OVERVIEW TAB ── */}
+      {/* OVERVIEW */}
       {activeTab === 'overview' && (
-        <div className="space-y-6">
-          {/* Description */}
-          <div className="bg-white dark:bg-gray-800 border border-gray-100 dark:border-gray-700 rounded-2xl p-6">
-            <h3 className="font-semibold text-gray-900 dark:text-white mb-3 flex items-center gap-2">
-              <MessageSquare className="w-4 h-4 text-indigo-500" /> Description
+        <div className="space-y-5">
+          <div className="rounded-xl border border-[#E5E5E5] bg-white p-6">
+            <h3 className="text-sm font-semibold text-[#111111] mb-3 flex items-center gap-2">
+              <MessageSquare className="w-4 h-4" /> Description
             </h3>
             {pr?.body ? (
-              <p className="text-sm text-gray-600 dark:text-gray-300 whitespace-pre-wrap leading-relaxed">{pr.body}</p>
+              <p className="text-sm text-[#111111] whitespace-pre-wrap leading-relaxed">{pr.body}</p>
             ) : (
-              <p className="text-sm text-gray-400 italic">No description provided.</p>
+              <p className="text-xs text-[#6B7280]">No pull request description provided.</p>
             )}
           </div>
 
-          {/* Changed Files quick list */}
           {pr?.changed_files?.length > 0 && (
-            <div className="bg-white dark:bg-gray-800 border border-gray-100 dark:border-gray-700 rounded-2xl p-6">
-              <h3 className="font-semibold text-gray-900 dark:text-white mb-4 flex items-center gap-2">
-                <FileCode2 className="w-4 h-4 text-indigo-500" /> Changed Files
+            <div className="rounded-xl border border-[#E5E5E5] bg-white p-6">
+              <h3 className="text-sm font-semibold text-[#111111] mb-4 flex items-center gap-2">
+                <FileCode2 className="w-4 h-4" /> Changed Files
               </h3>
-              <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+              <div className="space-y-2 max-h-60 overflow-y-auto">
                 {pr.changed_files.map((f, i) => (
-                  <div key={i} className="flex items-center justify-between py-2 px-3 rounded-lg bg-gray-50 dark:bg-gray-900/50 text-sm">
-                    <span className="font-mono text-gray-700 dark:text-gray-300 truncate mr-4">{f.filename}</span>
+                  <div
+                    key={i}
+                    className="flex items-center justify-between py-2 px-3 rounded-lg bg-[#F8F8F8] border border-[#E5E5E5] text-xs"
+                  >
+                    <span className="font-mono text-[#111111] truncate mr-4">{f.filename}</span>
                     <div className="flex items-center gap-3 shrink-0">
-                      <span className="text-green-600 font-medium text-xs">+{f.additions}</span>
-                      <span className="text-red-500 font-medium text-xs">−{f.deletions}</span>
-                      <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${
-                        f.status === 'added'    ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400' :
-                        f.status === 'removed'  ? 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400' :
-                                                   'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400'
-                      }`}>{f.status}</span>
+                      <span className="text-[#111111] font-medium">+{f.additions}</span>
+                      <span className="text-[#6B7280] font-medium">−{f.deletions}</span>
+                      <span className="px-2 py-0.5 rounded-full border border-[#E5E5E5] bg-white text-[11px] text-[#111111]">
+                        {f.status}
+                      </span>
                     </div>
                   </div>
                 ))}
@@ -375,90 +366,80 @@ export default function PRDetailPage() {
             </div>
           )}
 
-          {/* Merge Section */}
-          <div className="bg-white dark:bg-gray-800 border border-gray-100 dark:border-gray-700 rounded-2xl p-6">
-            <h3 className="font-semibold text-gray-900 dark:text-white mb-4 flex items-center gap-2">
-              <GitMerge className="w-4 h-4 text-indigo-500" /> Merge Pull Request
+          {/* Merge Controls */}
+          <div className="rounded-xl border border-[#E5E5E5] bg-white p-6">
+            <h3 className="text-sm font-semibold text-[#111111] mb-4 flex items-center gap-2">
+              <GitMerge className="w-4 h-4" /> Merge Controls
             </h3>
 
             {isMerged ? (
-              <div className="flex items-center gap-3 p-4 bg-purple-50 dark:bg-purple-900/10 rounded-xl border border-purple-200 dark:border-purple-800">
-                <CheckCircle2 className="w-5 h-5 text-purple-500" />
-                <p className="text-sm font-medium text-purple-700 dark:text-purple-400">This PR has been merged.</p>
+              <div className="flex items-center gap-3 p-4 bg-[#F8F8F8] rounded-lg border border-[#E5E5E5]">
+                <CheckCircle2 className="w-4 h-4 text-[#111111]" />
+                <p className="text-xs font-medium text-[#111111]">This pull request is merged.</p>
               </div>
             ) : isClosed ? (
-              <div className="flex items-center gap-3 p-4 bg-gray-50 dark:bg-gray-900/50 rounded-xl border border-gray-200 dark:border-gray-700">
-                <XCircle className="w-5 h-5 text-gray-400" />
-                <p className="text-sm text-gray-500">This PR has been closed without merging.</p>
+              <div className="flex items-center gap-3 p-4 bg-[#F8F8F8] rounded-lg border border-[#E5E5E5]">
+                <XCircle className="w-4 h-4 text-[#6B7280]" />
+                <p className="text-xs text-[#6B7280]">This pull request was closed without merging.</p>
               </div>
-            ) : pr?.agent_has_errors ? (
-              <div className="mb-4 p-4 bg-orange-50 dark:bg-orange-900/10 rounded-xl border border-orange-200 dark:border-orange-800">
-                <div className="flex items-center gap-2 mb-2">
-                  <AlertTriangle className="w-4 h-4 text-orange-500" />
-                  <span className="text-sm font-semibold text-orange-700 dark:text-orange-400">Agent detected issues</span>
-                </div>
-                <p className="text-xs text-orange-600 dark:text-orange-300">Review the Analysis tab for suggested fixes before merging.</p>
-              </div>
-            ) : null}
-
-            {!isMerged && !isClosed && (
-              <>
-                {pr?.mergeable_state && pr.mergeable_state !== 'clean' && pr.mergeable_state !== 'unknown' && (
-                  <div className="mb-4 flex items-center gap-2 text-sm text-yellow-600 dark:text-yellow-400">
-                    <AlertTriangle className="w-4 h-4" />
-                    Merge state: <code className="bg-yellow-100 dark:bg-yellow-900/30 px-1.5 py-0.5 rounded text-xs">{pr.mergeable_state}</code>
+            ) : (
+              <div className="space-y-3">
+                {pr?.agent_has_errors && (
+                  <div className="p-3.5 rounded-lg bg-[#F8F8F8] border border-[#111111] flex items-center gap-2.5 text-xs text-[#111111]">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>AI review flagged issues. Inspect the Analysis tab before merging.</span>
                   </div>
                 )}
-                <div className="space-y-3">
-                  <input
-                    type="text"
-                    placeholder={`Merge PR #${prNumber} via MergeMind`}
-                    value={mergeMsg}
-                    onChange={e => setMergeMsg(e.target.value)}
-                    className="w-full px-4 py-3 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-sm text-gray-800 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  />
-                  <button
-                    onClick={handleMerge}
-                    disabled={merging || !canMerge}
-                    className={`w-full flex items-center justify-center gap-2 py-3 rounded-xl font-semibold text-sm transition-all ${
-                      canMerge && !merging
-                        ? 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-lg hover:shadow-indigo-200 dark:hover:shadow-indigo-900'
-                        : 'bg-gray-200 dark:bg-gray-700 text-gray-400 cursor-not-allowed'
-                    }`}
-                  >
-                    {merging ? <Loader2 className="w-4 h-4 animate-spin" /> : <GitMerge className="w-4 h-4" />}
-                    {merging ? 'Merging…' : 'Merge Pull Request'}
-                  </button>
-                </div>
-              </>
+                <input
+                  type="text"
+                  placeholder={`Merge PR #${prNumber} via MergeMind`}
+                  value={mergeMsg}
+                  onChange={(e) => setMergeMsg(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E5E5] bg-white text-sm text-[#111111] placeholder-[#6B7280] focus:outline-none focus:border-[#111111]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setConfirmMergeOpen(true)}
+                  disabled={merging || !canMerge}
+                  className="w-full flex items-center justify-center gap-2 py-2.5 rounded-lg bg-[#111111] hover:bg-black/85 disabled:opacity-40 text-white text-sm font-medium transition-colors"
+                >
+                  <GitMerge className="w-4 h-4" />
+                  Merge Pull Request
+                </button>
+              </div>
             )}
           </div>
         </div>
       )}
 
-      {/* ── CHANGES TAB ── */}
+      {/* CHANGES */}
       {activeTab === 'changes' && (
-        <div className="bg-white dark:bg-gray-800 border border-gray-100 dark:border-gray-700 rounded-2xl overflow-hidden">
+        <div className="rounded-xl border border-[#E5E5E5] bg-white overflow-hidden">
           <button
+            type="button"
             onClick={() => setShowDiff(!showDiff)}
-            className="w-full flex items-center justify-between p-5 text-left hover:bg-gray-50 dark:hover:bg-gray-700/50 transition-colors"
+            className="w-full flex items-center justify-between p-4 text-left hover:bg-[#F8F8F8] transition-colors"
           >
-            <span className="font-semibold text-gray-900 dark:text-white flex items-center gap-2">
-              <FileCode2 className="w-4 h-4 text-indigo-500" /> Diff View
+            <span className="text-sm font-semibold text-[#111111] flex items-center gap-2">
+              <FileCode2 className="w-4 h-4" /> Unified Diff
             </span>
-            {showDiff ? <ChevronDown className="w-4 h-4 text-gray-400" /> : <ChevronRight className="w-4 h-4 text-gray-400" />}
+            {showDiff ? <ChevronDown className="w-4 h-4 text-[#6B7280]" /> : <ChevronRight className="w-4 h-4 text-[#6B7280]" />}
           </button>
           {showDiff && (
-            <div className="border-t border-gray-100 dark:border-gray-700 p-4 overflow-x-auto">
+            <div className="border-t border-[#E5E5E5] p-4 overflow-x-auto bg-[#F8F8F8]">
               {pr?.diff ? (
-                <pre className="text-xs font-mono leading-relaxed text-gray-700 dark:text-gray-300 whitespace-pre">
+                <pre className="text-xs font-mono leading-relaxed text-[#111111] whitespace-pre">
                   {pr.diff.split('\n').map((line, i) => (
                     <div
                       key={i}
-                      className={`px-2 py-0.5 rounded ${
-                        line.startsWith('+') && !line.startsWith('+++') ? 'bg-green-50 dark:bg-green-900/20 text-green-700 dark:text-green-400' :
-                        line.startsWith('-') && !line.startsWith('---') ? 'bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-400' :
-                        line.startsWith('@@') ? 'bg-blue-50 dark:bg-blue-900/20 text-blue-600 dark:text-blue-400' : ''
+                      className={`px-2 py-0.5 ${
+                        line.startsWith('+') && !line.startsWith('+++')
+                          ? 'bg-white font-semibold border-l-2 border-[#111111]'
+                          : line.startsWith('-') && !line.startsWith('---')
+                          ? 'bg-[#E5E5E5]/60 text-[#6B7280] border-l-2 border-[#6B7280]'
+                          : line.startsWith('@@')
+                          ? 'bg-[#111111] text-white'
+                          : ''
                       }`}
                     >
                       {line}
@@ -466,34 +447,39 @@ export default function PRDetailPage() {
                   ))}
                 </pre>
               ) : (
-                <p className="text-sm text-gray-400 text-center py-8">No diff available. GitHub token may be required.</p>
+                <p className="text-xs text-[#6B7280] text-center py-8">
+                  No diff available. Ensure a valid repository token is configured.
+                </p>
               )}
             </div>
           )}
         </div>
       )}
 
-      {/* ── COMMITS TAB ── */}
+      {/* COMMITS */}
       {activeTab === 'commits' && (
-        <div className="bg-white dark:bg-gray-800 border border-gray-100 dark:border-gray-700 rounded-2xl p-6">
-          <h3 className="font-semibold text-gray-900 dark:text-white mb-4 flex items-center gap-2">
-            <GitCommit className="w-4 h-4 text-indigo-500" /> Commits ({pr?.commits?.length || 0})
+        <div className="rounded-xl border border-[#E5E5E5] bg-white p-6">
+          <h3 className="text-sm font-semibold text-[#111111] mb-4 flex items-center gap-2">
+            <GitCommit className="w-4 h-4" /> Commits ({pr?.commits?.length || 0})
           </h3>
           {pr?.commits?.length === 0 ? (
-            <p className="text-sm text-gray-400 text-center py-8">No commits available. GitHub token may be required.</p>
+            <p className="text-xs text-[#6B7280] text-center py-8">No commit history available.</p>
           ) : (
-            <div className="space-y-3">
+            <div className="space-y-2.5">
               {pr?.commits?.map((c, i) => (
-                <div key={i} className="flex items-start gap-3 p-3 rounded-xl bg-gray-50 dark:bg-gray-900/50">
-                  <div className="w-7 h-7 rounded-full bg-indigo-100 dark:bg-indigo-900/50 flex items-center justify-center shrink-0 mt-0.5">
-                    <GitCommit className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-                  </div>
+                <div
+                  key={i}
+                  className="flex items-start gap-3 p-3 rounded-lg bg-[#F8F8F8] border border-[#E5E5E5]"
+                >
+                  <GitCommit className="w-4 h-4 text-[#111111] shrink-0 mt-0.5" />
                   <div className="min-w-0">
-                    <p className="text-sm font-medium text-gray-800 dark:text-gray-200 truncate">{c.message}</p>
-                    <div className="flex items-center gap-3 mt-1">
-                      <code className="text-xs text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-900/20 px-1.5 py-0.5 rounded">{c.sha}</code>
-                      <span className="text-xs text-gray-500">{c.author}</span>
-                      {c.date && <span className="text-xs text-gray-400">{new Date(c.date).toLocaleDateString()}</span>}
+                    <p className="text-xs font-medium text-[#111111] truncate">{c.message}</p>
+                    <div className="flex items-center gap-3 mt-1 text-[11px] text-[#6B7280]">
+                      <code className="bg-white border border-[#E5E5E5] px-1.5 py-0.5 rounded text-[#111111]">
+                        {c.sha}
+                      </code>
+                      <span>{c.author}</span>
+                      {c.date && <span>{new Date(c.date).toLocaleDateString()}</span>}
                     </div>
                   </div>
                 </div>
@@ -503,152 +489,103 @@ export default function PRDetailPage() {
         </div>
       )}
 
-      {/* ── ANALYSIS TAB ── */}
+      {/* ANALYSIS */}
       {activeTab === 'analysis' && (
-        <div className="space-y-6">
-          {/* Platform privacy assurance notice */}
-          <div className="flex items-start gap-3 p-4 rounded-2xl bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-100 dark:border-indigo-800/50">
-            <Lock className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
-            <div className="text-xs leading-relaxed text-indigo-900 dark:text-indigo-200">
-              <span className="font-semibold">MergeMind Platform Exclusive:</span> Analysis results, priority classification, and fixes are kept strictly on your MergeMind dashboard. Automated comments to GitHub have been disabled, so nothing is leaked to public pull requests unless you choose to post manually below.
-            </div>
+        <div className="space-y-5">
+          <div className="flex items-start gap-3 p-4 rounded-xl bg-[#F8F8F8] border border-[#E5E5E5]">
+            <Lock className="w-4 h-4 text-[#111111] shrink-0 mt-0.5" />
+            <p className="text-xs text-[#6B7280] leading-relaxed">
+              <strong className="text-[#111111]">Private Workspace Analysis:</strong> Review findings remain strictly inside your isolated MergeMind workspace until you explicitly post a comment below.
+            </p>
           </div>
 
-          {/* Agent Status & Overview */}
-          <div className="bg-white dark:bg-gray-800 border border-gray-100 dark:border-gray-700 rounded-2xl p-6">
-            <div className="flex items-center justify-between mb-5">
-              <h3 className="font-semibold text-gray-900 dark:text-white flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-indigo-500" /> AI Agent Verification & Fixes
-              </h3>
+          <div className="rounded-xl border border-[#E5E5E5] bg-white p-6 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h3 className="text-sm font-semibold text-[#111111]">AI Review &amp; Risk Summary</h3>
               <div className="flex items-center gap-2">
                 <button
+                  type="button"
                   onClick={fetchPR}
-                  title="Refresh"
-                  className="p-2 rounded-lg text-gray-400 hover:text-gray-700 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors"
+                  aria-label="Refresh analysis"
+                  className="p-2 rounded-lg border border-[#E5E5E5] hover:bg-[#F8F8F8] text-[#111111]"
                 >
-                  <RefreshCw className="w-4 h-4" />
+                  <RefreshCw className="w-3.5 h-3.5" />
                 </button>
                 <button
+                  type="button"
                   onClick={handleAnalyze}
                   disabled={analyzing}
-                  className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-sm font-semibold transition-all disabled:opacity-60 shadow-sm"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#111111] hover:bg-black/85 disabled:opacity-50 text-white text-xs font-medium"
                 >
-                  {analyzing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Zap className="w-4 h-4" />}
-                  {analyzing ? 'Analyzing PR…' : 'Re-analyze PR'}
+                  {analyzing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
+                  {analyzing ? 'Analyzing...' : 'Re-analyze PR'}
                 </button>
               </div>
             </div>
 
             {!pr?.agent_priority && !pr?.agent_has_errors ? (
-              <div className="text-center py-12 px-4">
-                <div className="w-14 h-14 rounded-2xl bg-indigo-50 dark:bg-indigo-900/30 flex items-center justify-center mx-auto mb-4">
-                  <Zap className="w-7 h-7 text-indigo-500" />
-                </div>
-                <h4 className="text-base font-semibold text-gray-900 dark:text-white mb-1">No analysis performed yet</h4>
-                <p className="text-xs text-gray-500 dark:text-gray-400 max-w-md mx-auto mb-5">
-                  Run the AI Orchestrator to verify whether this PR is High or Low priority and inspect code changes for any fixes needed.
+              <div className="text-center py-10">
+                <p className="text-sm font-medium text-[#111111] mb-1">No analysis completed yet</p>
+                <p className="text-xs text-[#6B7280] mb-4">
+                  Run the orchestrator to classify risk and inspect diffs against your codebase graph.
                 </p>
                 <button
+                  type="button"
                   onClick={handleAnalyze}
                   disabled={analyzing}
-                  className="inline-flex items-center gap-2 px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-sm font-semibold transition-all shadow-md"
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#111111] text-white text-xs font-medium"
                 >
-                  {analyzing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Zap className="w-4 h-4" />}
-                  Verify PR & Generate Fixes
+                  <Zap className="w-3.5 h-3.5" />
+                  Run Analysis
                 </button>
               </div>
             ) : (
-              <div className="space-y-5">
-                {/* Priority Card */}
-                <div className={`p-5 rounded-2xl border transition-all ${
-                  pr.agent_priority === 'HIGH'
-                    ? 'bg-amber-50/70 dark:bg-amber-950/20 border-amber-200 dark:border-amber-800/60'
-                    : 'bg-emerald-50/70 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-800/60'
-                }`}>
-                  <div className="flex items-start justify-between gap-4">
-                    <div className="flex items-start gap-3.5">
-                      <div className={`p-2.5 rounded-xl shrink-0 mt-0.5 ${
-                        pr.agent_priority === 'HIGH'
-                          ? 'bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300'
-                          : 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300'
-                      }`}>
-                        {pr.agent_priority === 'HIGH' ? (
-                          <ShieldAlert className="w-5 h-5" />
-                        ) : (
-                          <ShieldCheck className="w-5 h-5" />
-                        )}
-                      </div>
-                      <div>
-                        <div className="flex items-center gap-2 mb-1">
-                          <span className={`text-xs uppercase tracking-wider font-bold px-2 py-0.5 rounded-md ${
-                            pr.agent_priority === 'HIGH'
-                              ? 'bg-amber-200/80 text-amber-900 dark:bg-amber-900/60 dark:text-amber-200'
-                              : 'bg-emerald-200/80 text-emerald-900 dark:bg-emerald-900/60 dark:text-emerald-200'
-                          }`}>
-                            {pr.agent_priority} PRIORITY PR
-                          </span>
-                          <span className="text-xs text-gray-500 dark:text-gray-400">
-                            · Verified by Agent
-                          </span>
-                        </div>
-                        <p className="text-sm font-medium text-gray-800 dark:text-gray-200">
-                          {pr.agent_priority_reason || (
-                            pr.agent_priority === 'HIGH'
-                              ? 'Touches files with multiple dependents in the codebase graph or critical architecture logic.'
-                              : 'Isolated change with low blast radius and minimal dependency impact.'
-                          )}
-                        </p>
-                      </div>
-                    </div>
-                    <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-300 shrink-0">
-                      Status: {pr.agent_status || (pr.agent_has_errors ? 'PENDING_APPROVAL' : 'READY_TO_MERGE')}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Error status & Issues Card */}
-                <div className={`p-5 rounded-2xl border ${
-                  pr.agent_has_errors
-                    ? 'bg-rose-50/70 dark:bg-rose-950/20 border-rose-200 dark:border-rose-800/60'
-                    : 'bg-green-50/70 dark:bg-green-950/20 border-green-200 dark:border-green-800/60'
-                }`}>
-                  <div className="flex items-start gap-3.5 mb-3">
-                    <div className={`p-2 rounded-xl shrink-0 ${
-                      pr.agent_has_errors
-                        ? 'bg-rose-100 dark:bg-rose-900/40 text-rose-600 dark:text-rose-300'
-                        : 'bg-green-100 dark:bg-green-900/40 text-green-600 dark:text-green-300'
-                    }`}>
-                      {pr.agent_has_errors ? (
-                        <AlertTriangle className="w-5 h-5" />
+              <div className="space-y-4">
+                {/* Priority */}
+                <div className="p-5 rounded-xl border border-[#E5E5E5] bg-[#F8F8F8] flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                  <div className="flex items-start gap-3">
+                    <div className="w-8 h-8 rounded-lg bg-[#111111] text-white flex items-center justify-center shrink-0">
+                      {pr.agent_priority === 'HIGH' ? (
+                        <ShieldAlert className="w-4 h-4" />
                       ) : (
-                        <CheckCircle2 className="w-5 h-5" />
+                        <ShieldCheck className="w-4 h-4" />
                       )}
                     </div>
                     <div>
-                      <h4 className={`text-sm font-bold ${
-                        pr.agent_has_errors ? 'text-rose-900 dark:text-rose-200' : 'text-green-900 dark:text-green-200'
-                      }`}>
-                        {pr.agent_has_errors ? 'Issues Found In Code' : 'All Checks Passed — Zero Bugs Detected'}
-                      </h4>
-                      <p className={`text-xs mt-0.5 ${
-                        pr.agent_has_errors ? 'text-rose-700 dark:text-rose-300' : 'text-green-700 dark:text-green-400'
-                      }`}>
-                        {pr.agent_has_errors
-                          ? 'The agent found errors or risks in the diff. Review the clear fixes required below before merging.'
-                          : 'Diff verified against codebase graph and RAG context. No logical flaws, syntax errors, or regressions found.'}
+                      <span className="inline-block px-2 py-0.5 rounded bg-[#111111] text-white text-[10px] font-semibold uppercase tracking-wider mb-1.5">
+                        {pr.agent_priority} PRIORITY
+                      </span>
+                      <p className="text-xs text-[#111111] leading-relaxed">
+                        {pr.agent_priority_reason || 'Evaluated against repository dependency graph and static rules.'}
                       </p>
                     </div>
                   </div>
+                  <span className="px-2.5 py-1 rounded-full border border-[#E5E5E5] bg-white text-[11px] font-medium text-[#111111] shrink-0">
+                    {pr.agent_status || 'READY'}
+                  </span>
+                </div>
 
-                  {/* List of identified issues */}
+                {/* Issues */}
+                <div className="p-5 rounded-xl border border-[#E5E5E5] bg-white space-y-3">
+                  <div className="flex items-center gap-2.5">
+                    {pr.agent_has_errors ? (
+                      <AlertTriangle className="w-4 h-4 text-[#111111]" />
+                    ) : (
+                      <CheckCircle2 className="w-4 h-4 text-[#111111]" />
+                    )}
+                    <h4 className="text-sm font-semibold text-[#111111]">
+                      {pr.agent_has_errors ? 'Issues Detected' : 'No Blocking Defects Detected'}
+                    </h4>
+                  </div>
+
                   {pr.agent_has_errors && getIssues().length > 0 && (
-                    <div className="mt-3 pl-10 space-y-2">
-                      <p className="text-xs font-semibold text-rose-800 dark:text-rose-300 uppercase tracking-wide">
-                        Identified Issues:
-                      </p>
+                    <div className="space-y-2 pt-1">
                       {getIssues().map((issue, idx) => (
-                        <div key={idx} className="flex items-start gap-2 text-xs text-rose-900 dark:text-rose-200 bg-white/80 dark:bg-gray-900/60 p-2.5 rounded-xl border border-rose-100 dark:border-rose-900/40">
-                          <span className="w-4 h-4 rounded-full bg-rose-200 dark:bg-rose-900/60 text-rose-800 dark:text-rose-300 text-[10px] font-bold flex items-center justify-center shrink-0 mt-0.5">
+                        <div
+                          key={idx}
+                          className="flex items-start gap-2.5 text-xs text-[#111111] bg-[#F8F8F8] border border-[#E5E5E5] p-3 rounded-lg"
+                        >
+                          <span className="w-5 h-5 rounded-full bg-[#111111] text-white text-[10px] font-semibold flex items-center justify-center shrink-0">
                             {idx + 1}
                           </span>
                           <span className="leading-relaxed">{issue}</span>
@@ -658,91 +595,76 @@ export default function PRDetailPage() {
                   )}
                 </div>
 
-                {/* Clear Actionable Fixes Section */}
+                {/* Fix Steps & Snippet */}
                 {(pr.agent_has_errors || pr.agent_fix) && (
-                  <div className="bg-gray-50 dark:bg-gray-900/40 border border-gray-200 dark:border-gray-700 rounded-2xl p-5 space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-gray-200 dark:border-gray-700">
+                  <div className="p-5 rounded-xl border border-[#E5E5E5] bg-[#F8F8F8] space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#E5E5E5]">
                       <div className="flex items-center gap-2">
-                        <div className="p-1.5 rounded-lg bg-indigo-100 dark:bg-indigo-900/50 text-indigo-600 dark:text-indigo-400">
-                          <Wrench className="w-4 h-4" />
-                        </div>
-                        <div>
-                          <h4 className="font-bold text-sm text-gray-900 dark:text-white">
-                            What Fixes We Have To Do
-                          </h4>
-                          <p className="text-xs text-gray-500 dark:text-gray-400">
-                            Clear step-by-step resolution suggested by the agent
-                          </p>
-                        </div>
+                        <Wrench className="w-4 h-4 text-[#111111]" />
+                        <h4 className="text-sm font-semibold text-[#111111]">Suggested Fixes</h4>
                       </div>
-
                       <button
+                        type="button"
                         onClick={handleUseFixInComment}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition-colors"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E5E5E5] bg-white hover:bg-gray-100 text-xs font-medium text-[#111111]"
                       >
                         <MessageSquare className="w-3.5 h-3.5" />
-                        Insert into Comment Box
+                        Insert into Comment
                       </button>
                     </div>
 
-                    {/* Step-by-step fix cards */}
                     {getFixSteps().length > 0 && (
-                      <div className="space-y-2.5">
-                        <p className="text-xs font-semibold text-gray-700 dark:text-gray-300 uppercase tracking-wide">
-                          Actionable Steps:
-                        </p>
+                      <div className="space-y-2">
                         {getFixSteps().map((step, idx) => (
                           <div
                             key={idx}
-                            className="flex items-start gap-3 p-3.5 rounded-xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-xs"
+                            className="flex items-start gap-3 p-3 rounded-lg bg-white border border-[#E5E5E5] text-xs text-[#111111]"
                           >
-                            <span className="w-6 h-6 rounded-lg bg-indigo-600 text-white text-xs font-bold flex items-center justify-center shrink-0 shadow-xs mt-0.5">
+                            <span className="w-5 h-5 rounded bg-[#111111] text-white text-[10px] font-semibold flex items-center justify-center shrink-0">
                               {idx + 1}
                             </span>
-                            <div className="text-xs leading-relaxed text-gray-800 dark:text-gray-200">
-                              {step}
-                            </div>
+                            <span className="leading-relaxed">{step}</span>
                           </div>
                         ))}
                       </div>
                     )}
 
-                    {/* Suggested Code snippet */}
                     {getFixCode() && (
-                      <div className="rounded-xl border border-gray-200 dark:border-gray-700 overflow-hidden shadow-xs">
-                        <div className="bg-slate-800 text-slate-200 px-4 py-2.5 flex items-center justify-between text-xs border-b border-slate-700">
+                      <div className="rounded-xl border border-[#111111] overflow-hidden">
+                        <div className="bg-[#111111] text-white px-4 py-2.5 flex items-center justify-between text-xs">
                           <span className="font-mono flex items-center gap-2">
-                            <Code className="w-3.5 h-3.5 text-indigo-400" /> Suggested Code Fix
+                            <Code className="w-3.5 h-3.5" /> Suggested Patch
                           </span>
                           <button
+                            type="button"
                             onClick={() => handleCopyCode(getFixCode())}
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200 transition-colors text-xs font-medium"
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-white/10 hover:bg-white/20 text-white text-xs"
                           >
-                            {copiedCode ? <Check className="w-3.5 h-3.5 text-green-400" /> : <Copy className="w-3.5 h-3.5" />}
-                            {copiedCode ? 'Copied!' : 'Copy Code'}
+                            {copiedCode ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                            {copiedCode ? 'Copied' : 'Copy'}
                           </button>
                         </div>
-                        <div className="bg-slate-900 p-4 overflow-x-auto">
-                          <pre className="text-xs font-mono text-emerald-400 leading-relaxed whitespace-pre">
+                        <div className="bg-[#111111]/95 p-4 overflow-x-auto">
+                          <pre className="text-xs font-mono text-white leading-relaxed whitespace-pre">
                             {getFixCode()}
                           </pre>
                         </div>
                       </div>
                     )}
 
-                    {/* Full Raw Output (Collapsible) */}
                     {pr.agent_fix && (
-                      <div className="pt-2">
+                      <div>
                         <button
+                          type="button"
                           onClick={() => setShowFullRaw(!showFullRaw)}
-                          className="text-xs font-semibold text-gray-500 hover:text-gray-800 dark:hover:text-gray-300 flex items-center gap-1 transition-colors"
+                          className="text-xs font-medium text-[#6B7280] hover:text-[#111111] inline-flex items-center gap-1"
                         >
                           {showFullRaw ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-                          {showFullRaw ? 'Hide Full Agent Output' : 'View Full Agent Output & Explanation'}
+                          {showFullRaw ? 'Hide Detailed Rationale' : 'Show Detailed Rationale'}
                         </button>
                         {showFullRaw && (
-                          <div className="mt-2 p-4 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl">
-                            <pre className="text-xs font-mono text-gray-700 dark:text-gray-300 whitespace-pre-wrap leading-relaxed overflow-x-auto">
+                          <div className="mt-2 p-4 bg-white border border-[#E5E5E5] rounded-lg">
+                            <pre className="text-xs font-mono text-[#111111] whitespace-pre-wrap leading-relaxed">
                               {pr.agent_fix}
                             </pre>
                           </div>
@@ -755,47 +677,52 @@ export default function PRDetailPage() {
             )}
           </div>
 
-          {/* Manual Post Comment Section */}
-          <div id="comment-box-area" className="bg-white dark:bg-gray-800 border border-gray-100 dark:border-gray-700 rounded-2xl p-6">
-            <div className="flex items-center justify-between mb-2">
-              <h3 className="font-semibold text-gray-900 dark:text-white flex items-center gap-2">
-                <MessageSquare className="w-4 h-4 text-indigo-500" /> Post Review Note to GitHub
-              </h3>
+          {/* Manual Comment Box */}
+          <div id="comment-box-area" className="rounded-xl border border-[#E5E5E5] bg-white p-6 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-[#111111]">Post Review Comment to GitHub</h3>
               {(pr?.agent_has_errors || pr?.agent_fix) && (
                 <button
+                  type="button"
                   onClick={handleUseFixInComment}
-                  className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1"
+                  className="text-xs font-medium text-[#111111] underline hover:no-underline"
                 >
-                  <Sparkles className="w-3.5 h-3.5" /> Fill with Suggested Fix
+                  Fill with Suggested Fix
                 </button>
               )}
             </div>
-            <p className="text-xs text-gray-500 dark:text-gray-400 mb-4">
-              Write a comment to the developer or send the suggested fixes above. This is <strong>only</strong> posted to GitHub when you explicitly click the button below.
-            </p>
             <textarea
               rows={4}
-              placeholder="e.g. Please update the banner layout and add null-safety checks as suggested in the analysis..."
+              placeholder="Write a review comment for this pull request..."
               value={commentText}
-              onChange={e => setCommentText(e.target.value)}
-              className="w-full px-4 py-3 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-sm text-gray-800 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 resize-none mb-3 font-mono text-xs"
+              onChange={(e) => setCommentText(e.target.value)}
+              className="w-full p-3.5 rounded-lg border border-[#E5E5E5] bg-white text-xs font-mono text-[#111111] placeholder-[#6B7280] focus:outline-none focus:border-[#111111]"
             />
             <div className="flex items-center justify-between">
-              <span className="text-xs text-gray-400">
-                {commentText.length} characters
-              </span>
+              <span className="text-xs text-[#6B7280]">{commentText.length} characters</span>
               <button
+                type="button"
                 onClick={handlePostComment}
                 disabled={postingComment || !commentText.trim()}
-                className="flex items-center gap-2 px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-sm font-semibold transition-all shadow-sm"
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#111111] hover:bg-black/85 disabled:opacity-50 text-white text-xs font-medium"
               >
-                {postingComment ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
-                {postingComment ? 'Posting to GitHub…' : 'Post Comment to GitHub'}
+                {postingComment && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {postingComment ? 'Posting...' : 'Post to GitHub'}
               </button>
             </div>
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={confirmMergeOpen}
+        title={`Merge Pull Request #${prNumber}?`}
+        description="This action will merge the pull request directly into the base branch on GitHub."
+        confirmLabel="Confirm Merge"
+        loading={merging}
+        onConfirm={handleMerge}
+        onCancel={() => setConfirmMergeOpen(false)}
+      />
     </div>
   );
 }

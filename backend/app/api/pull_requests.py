@@ -1,94 +1,103 @@
 """
-Pull Request API — /api/prs
-
-Endpoints:
-  GET  /api/prs?repo_url=...          — list all PRs for a repo
-  GET  /api/prs/{pr_number}?repo_url=... — full PR detail (diff, commits, agent analysis)
-  POST /api/prs/{pr_number}/analyze   — trigger on-demand agent analysis
-  POST /api/prs/{pr_number}/merge     — merge the PR via GitHub API
-  POST /api/prs/{pr_number}/comment   — post a comment (fix summary) on the PR
+Pull Request API — /api/prs (Strictly Authenticated & Tenant Isolated)
 """
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+import asyncio
+import threading
 from typing import Optional
-from app.graph.neo4j_client import neo4j_client
-from app.brain.indexing_pipeline import repo_tokens
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from app.api.brain import get_owned_project
+from app.core.auth import get_current_user
 from app.core.config import settings
+from app.core.security import decrypt_secret
+from app.database import get_db
+from app.graph.neo4j_client import neo4j_client
+from app.models.project import Project
+from app.models.user import User
 
 router = APIRouter()
 
 
-def _get_token(repo_url: str) -> str:
-    return repo_tokens.get(repo_url) or settings.GITHUB_TOKEN or ""
+def _get_project_token(proj: Project) -> str:
+    if proj.github_token:
+        dec = decrypt_secret(proj.github_token)
+        if dec:
+            return dec
+    return settings.GITHUB_TOKEN or ""
 
 
 def _repo_full_name(repo_url: str) -> str:
-    """Extract 'owner/repo' from a GitHub URL."""
     parts = repo_url.rstrip("/").split("/")
     if len(parts) >= 2:
-        return f"{parts[-2]}/{parts[-1]}"
+        return f"{parts[-2]}/{parts[-1].replace('.git', '')}"
     return ""
 
 
-# ── Models ───────────────────────────────────────────────────────────────────
-
 class MergeRequest(BaseModel):
-    repo_url: str
+    repo_url: Optional[str] = None
+    project_id: Optional[str] = None
     commit_message: Optional[str] = "Merged via MergeMind"
 
+
 class CommentRequest(BaseModel):
-    repo_url: str
+    repo_url: Optional[str] = None
+    project_id: Optional[str] = None
     comment: str
 
+
 class AnalyzeRequest(BaseModel):
-    repo_url: str
+    repo_url: Optional[str] = None
+    project_id: Optional[str] = None
     sync: Optional[bool] = False
 
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
-
-def _fetch_pr_node(repo_url: str, pr_number: int) -> dict:
-    """Fetch the PullRequest node from Neo4j and return it as a dict."""
-    repo_fragment = _repo_full_name(repo_url)
+def _fetch_pr_node(project_id: str, user_id: int, pr_number: int) -> Optional[dict]:
     with neo4j_client.get_session() as session:
-        result = session.run("""
-            MATCH (pr:PullRequest)
-            WHERE pr.pr_number = $pr_number
-              AND pr.id CONTAINS $repo_fragment
+        result = session.run(
+            """
+            MATCH (pr:PullRequest {project_id: $project_id, user_id: $user_id, pr_number: $pr_number})
             RETURN pr
-        """, pr_number=pr_number, repo_fragment=repo_fragment).single()
-
+            LIMIT 1
+            """,
+            project_id=project_id,
+            user_id=user_id,
+            pr_number=pr_number,
+        ).single()
         if not result:
             return None
-
-        node = dict(result["pr"])
-        return node
+        return dict(result["pr"])
 
 
-def _fetch_pr_files(pr_id: str) -> list:
-    """Fetch files changed by this PR from the graph."""
+def _fetch_pr_files(pr_id: str, user_id: int) -> list:
     with neo4j_client.get_session() as session:
-        result = session.run("""
-            MATCH (pr:PullRequest {id: $pr_id})-[:MODIFIES]->(f:File)
+        result = session.run(
+            """
+            MATCH (pr:PullRequest {id: $pr_id, user_id: $user_id})-[:MODIFIES]->(f:File {user_id: $user_id})
             RETURN f.path AS path, f.language AS language
-        """, pr_id=pr_id)
+            """,
+            pr_id=pr_id,
+            user_id=user_id,
+        )
         return [{"path": r["path"], "language": r["language"]} for r in result]
 
 
 def _fetch_github_pr_details(repo_full_name: str, pr_number: int, token: str) -> dict:
-    """Fetch live diff, commits, description from GitHub."""
     empty = {
         "diff": "", "commits": [], "body": "", "changed_files": [],
         "additions": 0, "deletions": 0, "head_branch": "", "base_branch": "",
         "mergeable": None, "mergeable_state": "unknown",
-        "github_url": "", "created_at": "", "updated_at": ""
+        "github_url": "", "created_at": "", "updated_at": "",
     }
-    if not token:
+    if not token or not repo_full_name:
         return empty
 
     try:
         from github import Github
+
         g = Github(token)
         repo = g.get_repo(repo_full_name)
         pr = repo.get_pull(pr_number)
@@ -97,8 +106,8 @@ def _fetch_github_pr_details(repo_full_name: str, pr_number: int, token: str) ->
             {
                 "sha": c.sha[:7],
                 "message": c.commit.message.split("\n")[0],
-                "author": c.commit.author.name,
-                "date": c.commit.author.date.isoformat() if c.commit.author.date else ""
+                "author": c.commit.author.name if c.commit.author else "unknown",
+                "date": c.commit.author.date.isoformat() if c.commit.author and c.commit.author.date else "",
             }
             for c in pr.get_commits()
         ]
@@ -107,13 +116,15 @@ def _fetch_github_pr_details(repo_full_name: str, pr_number: int, token: str) ->
         changed_files = []
         for f in pr.get_files():
             diff_parts.append(f"--- {f.filename}\n{f.patch or ''}")
-            changed_files.append({
-                "filename": f.filename,
-                "status": f.status,
-                "additions": f.additions,
-                "deletions": f.deletions,
-                "changes": f.changes,
-            })
+            changed_files.append(
+                {
+                    "filename": f.filename,
+                    "status": f.status,
+                    "additions": f.additions,
+                    "deletions": f.deletions,
+                    "changes": f.changes,
+                }
+            )
 
         return {
             "diff": "\n\n".join(diff_parts),
@@ -122,11 +133,11 @@ def _fetch_github_pr_details(repo_full_name: str, pr_number: int, token: str) ->
             "changed_files": changed_files,
             "additions": pr.additions,
             "deletions": pr.deletions,
-            "head_branch": pr.head.ref,
-            "base_branch": pr.base.ref,
+            "head_branch": pr.head.ref if pr.head else "",
+            "base_branch": pr.base.ref if pr.base else "",
             "mergeable": pr.mergeable,
-            "mergeable_state": pr.mergeable_state,
-            "github_url": pr.html_url,
+            "mergeable_state": pr.mergeable_state or "unknown",
+            "github_url": pr.html_url or "",
             "created_at": pr.created_at.isoformat() if pr.created_at else "",
             "updated_at": pr.updated_at.isoformat() if pr.updated_at else "",
         }
@@ -135,62 +146,111 @@ def _fetch_github_pr_details(repo_full_name: str, pr_number: int, token: str) ->
         return empty
 
 
-# ── Routes ────────────────────────────────────────────────────────────────────
-
 @router.get("")
-async def list_prs(repo_url: str, status: Optional[str] = None):
-    """List all PRs for a repository, optionally filtered by status."""
-    repo_fragment = _repo_full_name(repo_url)
+async def list_prs(
+    repo_url: Optional[str] = None,
+    project_id: Optional[str] = None,
+    status: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    proj = get_owned_project(db, current_user.id, project_id=project_id, repo_url=repo_url)
+    repo_fragment = _repo_full_name(proj.repository_url)
+    token = _get_project_token(proj)
+    user_id = current_user.id
+
     with neo4j_client.get_session() as session:
         query = """
-            MATCH (pr:PullRequest)
-            WHERE pr.id CONTAINS $repo_fragment
+            MATCH (pr:PullRequest {project_id: $project_id, user_id: $user_id})
         """
-        params = {"repo_fragment": repo_fragment, "status": status}
+        params = {"project_id": proj.project_id, "user_id": user_id, "status": status}
         if status:
-            query += " AND pr.status = $status"
+            query += " WHERE pr.status = $status"
         query += " RETURN pr ORDER BY pr.created_at DESC"
 
         result = session.run(query, **params)
         prs = []
+        seen_nums = set()
+        unanalyzed_prs = []
+
         for r in result:
             node = dict(r["pr"])
-            prs.append({
-                "id": node.get("pr_number"),
-                "title": node.get("title", ""),
-                "author": node.get("author", "unknown"),
-                "status": node.get("status", "OPEN"),
-                "timestamp": node.get("created_at", 0),
-                "priority": node.get("agent_priority", "Normal"),
-                "has_errors": node.get("agent_has_errors", False),
-                "agent_status": node.get("agent_status", ""),
-                "head_branch": node.get("head_branch", ""),
-                "base_branch": node.get("base_branch", ""),
-                "github_url": node.get("github_url", ""),
-            })
+            pr_num = node.get("pr_number")
+            if pr_num in seen_nums:
+                continue
+            seen_nums.add(pr_num)
+
+            agent_status = node.get("agent_status") or ""
+            prio = node.get("agent_priority") or ("High" if node.get("agent_has_errors") else "Normal")
+
+            if not agent_status and node.get("status") == "OPEN" and pr_num:
+                unanalyzed_prs.append(pr_num)
+
+            prs.append(
+                {
+                    "id": pr_num or node.get("id"),
+                    "pr_number": pr_num,
+                    "title": node.get("title", ""),
+                    "author": node.get("author", "unknown"),
+                    "status": node.get("status", "OPEN"),
+                    "timestamp": node.get("created_at", 0),
+                    "priority": prio,
+                    "has_errors": bool(node.get("agent_has_errors", False)),
+                    "agent_status": agent_status,
+                    "head_branch": node.get("head_branch", ""),
+                    "base_branch": node.get("base_branch", ""),
+                    "github_url": node.get("github_url", ""),
+                }
+            )
+
+    if unanalyzed_prs and repo_fragment and token:
+        from app.agent.orchestrator import run_agent_for_pr
+
+        for pnum in unanalyzed_prs[:3]:
+            threading.Thread(
+                target=run_agent_for_pr,
+                args=(repo_fragment, pnum, token, proj.project_id, user_id),
+                daemon=True,
+            ).start()
+
     return {"prs": prs}
 
 
 @router.get("/{pr_number}")
-async def get_pr_detail(pr_number: int, repo_url: str):
-    """Full PR detail: node data + live GitHub info + agent analysis."""
-    token = _get_token(repo_url)
-    repo_full_name = _repo_full_name(repo_url)
+async def get_pr_detail(
+    pr_number: int,
+    repo_url: Optional[str] = None,
+    project_id: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    proj = get_owned_project(db, current_user.id, project_id=project_id, repo_url=repo_url)
+    token = _get_project_token(proj)
+    repo_full_name = _repo_full_name(proj.repository_url)
+    user_id = current_user.id
 
-    # 1. Fetch from Neo4j
-    node = _fetch_pr_node(repo_url, pr_number)
+    node = _fetch_pr_node(proj.project_id, user_id, pr_number)
     if not node:
-        raise HTTPException(status_code=404, detail=f"PR #{pr_number} not found in graph.")
+        raise HTTPException(status_code=404, detail=f"PR #{pr_number} not found.")
 
     pr_id = node.get("id", "")
-    files_in_graph = _fetch_pr_files(pr_id)
-
-    # 2. Fetch live data from GitHub
+    files_in_graph = _fetch_pr_files(pr_id, user_id)
     gh_data = _fetch_github_pr_details(repo_full_name, pr_number, token)
+
+    agent_status = node.get("agent_status") or ""
+    if not agent_status and token and repo_full_name:
+        from app.agent.orchestrator import run_agent_for_pr
+
+        threading.Thread(
+            target=run_agent_for_pr,
+            args=(repo_full_name, pr_number, token, proj.project_id, user_id),
+            daemon=True,
+        ).start()
+        agent_status = "ANALYZING"
 
     return {
         "pr_number": pr_number,
-        "title": node.get("title", ""),
+        "title": node.get("title", "") or f"Pull Request #{pr_number}",
         "author": node.get("author", "unknown"),
         "status": node.get("status", "OPEN"),
         "body": gh_data.get("body") or node.get("body", ""),
@@ -206,7 +266,6 @@ async def get_pr_detail(pr_number: int, repo_url: str):
         "diff": gh_data.get("diff", ""),
         "mergeable": gh_data.get("mergeable"),
         "mergeable_state": gh_data.get("mergeable_state", "unknown"),
-        # Agent analysis data
         "agent_priority": node.get("agent_priority", ""),
         "agent_priority_reason": node.get("agent_priority_reason", ""),
         "agent_has_errors": bool(node.get("agent_has_errors", False)),
@@ -214,56 +273,76 @@ async def get_pr_detail(pr_number: int, repo_url: str):
         "agent_fix_steps": node.get("agent_fix_steps") or [],
         "agent_fix_code": node.get("agent_fix_code", ""),
         "agent_fix": node.get("agent_fix", ""),
-        "agent_status": node.get("agent_status", ""),
+        "agent_github_comment": node.get("agent_github_comment", ""),
         "agent_summary": node.get("agent_summary", ""),
-        # Graph-indexed changed files
+        "agent_status": agent_status,
         "files_in_graph": files_in_graph,
     }
 
 
 @router.post("/{pr_number}/analyze")
-async def analyze_pr(pr_number: int, req: AnalyzeRequest):
-    """Trigger on-demand agent analysis for a PR."""
-    token = _get_token(req.repo_url)
-    repo_full_name = _repo_full_name(req.repo_url)
-
+async def analyze_pr(
+    pr_number: int,
+    req: AnalyzeRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    proj = get_owned_project(db, current_user.id, project_id=req.project_id, repo_url=req.repo_url)
+    token = _get_project_token(proj)
+    repo_full_name = _repo_full_name(proj.repository_url)
     if not repo_full_name:
-        raise HTTPException(status_code=400, detail="Invalid repo_url")
+        raise HTTPException(status_code=400, detail="Invalid repository URL")
+
+    node = _fetch_pr_node(proj.project_id, current_user.id, pr_number)
+    if not node:
+        raise HTTPException(status_code=404, detail=f"PR #{pr_number} not found.")
 
     from app.agent.orchestrator import run_agent_for_pr
 
     if req.sync:
-        import asyncio
         loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, run_agent_for_pr, repo_full_name, pr_number, token)
+        await loop.run_in_executor(
+            None,
+            run_agent_for_pr,
+            repo_full_name,
+            pr_number,
+            token,
+            proj.project_id,
+            current_user.id,
+        )
         return {"status": "analysis_completed", "pr_number": pr_number}
 
-    import threading
-    def run_analysis():
-        try:
-            run_agent_for_pr(repo_full_name, pr_number, token)
-        except Exception as e:
-            print(f"[PR Analyze] Error: {e}")
-
-    t = threading.Thread(target=run_analysis, daemon=True)
-    t.start()
-
+    threading.Thread(
+        target=run_agent_for_pr,
+        args=(repo_full_name, pr_number, token, proj.project_id, current_user.id),
+        daemon=True,
+    ).start()
     return {"status": "analysis_started", "pr_number": pr_number}
 
 
 @router.post("/{pr_number}/merge")
-async def merge_pr(pr_number: int, req: MergeRequest):
-    """Merge the PR via GitHub API and update Neo4j status."""
-    token = _get_token(req.repo_url)
-    repo_full_name = _repo_full_name(req.repo_url)
+async def merge_pr(
+    pr_number: int,
+    req: MergeRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    proj = get_owned_project(db, current_user.id, project_id=req.project_id, repo_url=req.repo_url)
+    token = _get_project_token(proj)
+    repo_full_name = _repo_full_name(proj.repository_url)
 
     if not token:
-        raise HTTPException(status_code=400, detail="No GitHub token configured. Cannot merge.")
+        raise HTTPException(status_code=400, detail="No GitHub token configured for this project.")
     if not repo_full_name:
-        raise HTTPException(status_code=400, detail="Invalid repo_url")
+        raise HTTPException(status_code=400, detail="Invalid repository URL.")
+
+    node = _fetch_pr_node(proj.project_id, current_user.id, pr_number)
+    if not node:
+        raise HTTPException(status_code=404, detail=f"PR #{pr_number} not found.")
 
     try:
         from github import Github
+
         g = Github(token)
         repo = g.get_repo(repo_full_name)
         pr = repo.get_pull(pr_number)
@@ -275,15 +354,18 @@ async def merge_pr(pr_number: int, req: MergeRequest):
 
         merge_result = pr.merge(
             commit_message=req.commit_message or "Merged via MergeMind",
-            merge_method="merge"
+            merge_method="merge",
         )
 
-        # Update Neo4j status
         with neo4j_client.get_session() as session:
-            pr_id = f"pr:{repo_full_name}:{pr_number}"
             session.run(
-                "MATCH (pr:PullRequest {id: $id}) SET pr.status = 'MERGED'",
-                id=pr_id
+                """
+                MATCH (pr:PullRequest {project_id: $project_id, user_id: $user_id, pr_number: $pr_number})
+                SET pr.status = 'MERGED'
+                """,
+                project_id=proj.project_id,
+                user_id=current_user.id,
+                pr_number=pr_number,
             )
 
         return {
@@ -292,7 +374,6 @@ async def merge_pr(pr_number: int, req: MergeRequest):
             "message": merge_result.message,
             "pr_number": pr_number,
         }
-
     except HTTPException:
         raise
     except Exception as e:
@@ -300,31 +381,43 @@ async def merge_pr(pr_number: int, req: MergeRequest):
 
 
 @router.post("/{pr_number}/comment")
-async def post_pr_comment(pr_number: int, req: CommentRequest):
-    """Post a comment (fix summary) on the PR in GitHub."""
-    token = _get_token(req.repo_url)
-    repo_full_name = _repo_full_name(req.repo_url)
+async def post_pr_comment(
+    pr_number: int,
+    req: CommentRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    proj = get_owned_project(db, current_user.id, project_id=req.project_id, repo_url=req.repo_url)
+    token = _get_project_token(proj)
+    repo_full_name = _repo_full_name(proj.repository_url)
 
     if not token:
-        raise HTTPException(status_code=400, detail="No GitHub token configured.")
+        raise HTTPException(status_code=400, detail="No GitHub token configured for this project.")
+
+    node = _fetch_pr_node(proj.project_id, current_user.id, pr_number)
+    if not node:
+        raise HTTPException(status_code=404, detail=f"PR #{pr_number} not found.")
 
     try:
         from github import Github
+
         g = Github(token)
         repo = g.get_repo(repo_full_name)
         pr = repo.get_pull(pr_number)
-        comment_body = f"**MergeMind Fix Summary:**\n\n{req.comment}"
-        comment = pr.create_issue_comment(comment_body)
+        comment = pr.create_issue_comment(req.comment)
 
-        # Also store in Neo4j
         with neo4j_client.get_session() as session:
-            pr_id = f"pr:{repo_full_name}:{pr_number}"
             session.run(
-                "MATCH (pr:PullRequest {id: $id}) SET pr.agent_summary = $summary",
-                id=pr_id, summary=req.comment
+                """
+                MATCH (pr:PullRequest {project_id: $project_id, user_id: $user_id, pr_number: $pr_number})
+                SET pr.agent_summary = $summary
+                """,
+                project_id=proj.project_id,
+                user_id=current_user.id,
+                pr_number=pr_number,
+                summary=req.comment,
             )
 
         return {"status": "comment_posted", "comment_id": comment.id, "pr_number": pr_number}
-
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to post comment: {str(e)}")

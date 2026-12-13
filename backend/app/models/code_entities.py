@@ -3,6 +3,8 @@ from typing import List, Optional, Literal
 
 class CodeEntity(BaseModel):
     id: str
+    project_id: Optional[str] = ""
+    user_id: Optional[int] = None
 
 class DirectoryModel(CodeEntity):
     repository_id: str

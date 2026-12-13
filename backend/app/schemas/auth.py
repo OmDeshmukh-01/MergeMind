@@ -1,21 +1,29 @@
 """
-Pydantic schemas for authentication requests and responses.
+Pydantic schemas for authentication, profile management, and session responses.
 """
 
-from pydantic import BaseModel, EmailStr, Field
-from typing import Optional
 from datetime import datetime
+from pydantic import BaseModel, EmailStr, Field
 
 
 class RegisterRequest(BaseModel):
     username: str = Field(..., min_length=2, max_length=50, description="Display name")
     email: EmailStr
-    password: str = Field(..., min_length=6, description="Must be at least 6 characters")
+    password: str = Field(..., min_length=6, max_length=128, description="Must be at least 6 characters")
 
 
 class LoginRequest(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class ProfileUpdateRequest(BaseModel):
+    username: str = Field(..., min_length=2, max_length=50)
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=128)
+    new_password: str = Field(..., min_length=6, max_length=128)
 
 
 class UserResponse(BaseModel):

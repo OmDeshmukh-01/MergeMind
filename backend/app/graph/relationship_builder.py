@@ -1,4 +1,6 @@
+from typing import Optional
 from app.graph.neo4j_client import neo4j_client
+
 
 class RelationshipBuilder:
     def __init__(self):
@@ -60,36 +62,83 @@ class RelationshipBuilder:
         with neo4j_client.get_session() as session:
             session.run(query, class_id=class_id, func_id=func_id)
 
-    def link_class_inherits(self, child_class_id: str, parent_class_name: str):
-        # We might only know the parent class by name initially. 
-        # A more advanced pass would resolve the name to a specific class ID.
-        # For now, we create a pseudo-node or resolve if possible.
+    def link_class_inherits(
+        self,
+        child_class_id: str,
+        parent_class_name: str,
+        project_id: str = "",
+        user_id: Optional[int] = None,
+    ):
+        parent_id = f"class_ref:{project_id}:{parent_class_name}" if project_id else f"class_ref:{parent_class_name}"
         query = """
         MATCH (child:Class {id: $child_id})
-        MERGE (parent:Class {name: $parent_name}) // simplified resolution
+        MERGE (parent:Class {id: $parent_id})
+        SET parent.name = $parent_name,
+            parent.project_id = coalesce(parent.project_id, $project_id),
+            parent.user_id = coalesce(parent.user_id, $user_id)
         MERGE (child)-[:INHERITS]->(parent)
         """
         with neo4j_client.get_session() as session:
-            session.run(query, child_id=child_class_id, parent_name=parent_class_name)
+            session.run(
+                query,
+                child_id=child_class_id,
+                parent_id=parent_id,
+                parent_name=parent_class_name,
+                project_id=project_id,
+                user_id=user_id,
+            )
 
-    def link_file_imports_module(self, file_id: str, module_name: str):
-        # Could be an external package or a local module.
+    def link_file_imports_module(
+        self,
+        file_id: str,
+        module_name: str,
+        project_id: str = "",
+        user_id: Optional[int] = None,
+    ):
+        module_id = f"module:{project_id}:{module_name}" if project_id else module_name
         query = """
         MATCH (f:File {id: $file_id})
-        MERGE (m:Module {id: $module_name, name: $module_name})
+        MERGE (m:Module {id: $module_id})
+        SET m.name = $module_name,
+            m.project_id = coalesce(m.project_id, $project_id),
+            m.user_id = coalesce(m.user_id, $user_id)
         MERGE (f)-[:IMPORTS]->(m)
         """
         with neo4j_client.get_session() as session:
-            session.run(query, file_id=file_id, module_name=module_name)
+            session.run(
+                query,
+                file_id=file_id,
+                module_id=module_id,
+                module_name=module_name,
+                project_id=project_id,
+                user_id=user_id,
+            )
 
-    def link_function_calls(self, caller_id: str, called_name: str):
+    def link_function_calls(
+        self,
+        caller_id: str,
+        called_name: str,
+        project_id: str = "",
+        user_id: Optional[int] = None,
+    ):
+        called_id = f"func_ref:{project_id}:{called_name}" if project_id else f"func_ref:{called_name}"
         query = """
         MATCH (caller:Function {id: $caller_id})
-        MERGE (called:Function {name: $called_name}) // simplified resolution
+        MERGE (called:Function {id: $called_id})
+        SET called.name = $called_name,
+            called.project_id = coalesce(called.project_id, $project_id),
+            called.user_id = coalesce(called.user_id, $user_id)
         MERGE (caller)-[:CALLS]->(called)
         """
         with neo4j_client.get_session() as session:
-            session.run(query, caller_id=caller_id, called_name=called_name)
+            session.run(
+                query,
+                caller_id=caller_id,
+                called_id=called_id,
+                called_name=called_name,
+                project_id=project_id,
+                user_id=user_id,
+            )
 
     def link_endpoint_to_function(self, endpoint_id: str, func_id: str):
         query = """
@@ -116,4 +165,3 @@ class RelationshipBuilder:
         """
         with neo4j_client.get_session() as session:
             session.run(query, pr_id=pr_id, file_id=file_id)
-

@@ -1,105 +1,164 @@
-import { Outlet, NavLink, useNavigate } from 'react-router-dom';
-import { FilePlus, GitMerge, Layers, LogOut, HelpCircle, GitPullRequest } from 'lucide-react';
+import { useState } from 'react';
+import { Outlet, NavLink, useNavigate, Link } from 'react-router-dom';
+import {
+  LayoutDashboard,
+  GitPullRequest,
+  FolderGit2,
+  FileText,
+  Layers,
+  Bot,
+  Settings,
+  LogOut,
+  GitMerge,
+  Menu,
+  X,
+} from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 
 export default function DashboardLayout() {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
+  const [mobileOpen, setMobileOpen] = useState(false);
 
   const navItems = [
-    { name: 'Pull Requests', path: '/dashboard', icon: GitMerge, exact: true },
-    { name: 'All PRs', path: '/dashboard/all-prs', icon: GitPullRequest },
-    { name: 'Add Doc', path: '/dashboard/add-doc', icon: FilePlus },
+    { name: 'Overview', path: '/dashboard', icon: LayoutDashboard, exact: true },
+    { name: 'Pull Requests', path: '/dashboard/all-prs', icon: GitPullRequest },
+    { name: 'Projects', path: '/dashboard/projects', icon: FolderGit2 },
+    { name: 'Documents', path: '/dashboard/add-doc', icon: FileText },
     { name: 'Architecture', path: '/dashboard/architecture', icon: Layers },
+    { name: 'AI Assistant', path: '/dashboard/assistant', icon: Bot },
+    { name: 'Settings', path: '/dashboard/settings', icon: Settings },
   ];
 
-  const handleLogout = () => {
-    logout();
+  const handleLogout = async () => {
+    await logout();
     navigate('/login');
   };
 
-  return (
-    <div className="min-h-screen bg-[#f3f4f6] dark:bg-gray-950 p-4 sm:p-6 lg:p-8 flex items-center justify-center">
-      <div className="w-full max-w-[1400px] h-[90vh] min-h-[700px] bg-white dark:bg-gray-900 rounded-[2.5rem] shadow-xl flex overflow-hidden border border-gray-100 dark:border-gray-800">
-
-        {/* ── Sidebar ── */}
-        <div className="w-64 border-r border-gray-100 dark:border-gray-800 p-8 flex flex-col justify-between flex-shrink-0">
-          <div>
-            {/* Logo */}
-            <div className="flex items-center gap-3 mb-12">
-              <div className="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center">
-                <div className="w-4 h-4 rounded-full border-2 border-white" />
-              </div>
-              <span className="font-bold text-xl text-gray-900 dark:text-white">MergeMind</span>
+  const sidebarContent = (
+    <div className="flex flex-col justify-between h-full">
+      <div>
+        {/* Brand */}
+        <div className="h-16 px-5 flex items-center justify-between border-b border-[#E5E5E5]">
+          <Link to="/dashboard" className="flex items-center gap-2.5">
+            <div className="w-7 h-7 rounded-lg bg-[#111111] flex items-center justify-center">
+              <GitMerge className="w-3.5 h-3.5 text-white" />
             </div>
+            <span className="font-semibold text-sm tracking-tight text-[#111111]">MergeMind</span>
+          </Link>
+          <button
+            type="button"
+            onClick={() => setMobileOpen(false)}
+            aria-label="Close navigation menu"
+            className="lg:hidden p-1 text-[#6B7280] hover:text-[#111111]"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
 
-            {/* Nav */}
-            <nav className="space-y-2">
-              {navItems.map((item) => (
-                <NavLink
-                  key={item.name}
-                  to={item.path}
-                  end={item.exact}
-                  className={({ isActive }) =>
-                    `flex items-center gap-4 px-4 py-3 rounded-xl transition-all font-medium ${
-                      isActive
-                        ? 'bg-gray-100 dark:bg-gray-800 text-gray-900 dark:text-white'
-                        : 'text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white hover:bg-gray-50 dark:hover:bg-gray-800/50'
-                    }`
-                  }
-                >
-                  <item.icon className="w-5 h-5" />
-                  {item.name}
-                </NavLink>
-              ))}
-            </nav>
-          </div>
-
-          {/* Bottom section */}
-          <div className="space-y-2">
-            {/* Upgrade card */}
-            <div className="p-4 bg-indigo-50 dark:bg-indigo-900/20 rounded-2xl mb-4">
-              <h4 className="font-semibold text-indigo-900 dark:text-indigo-100 text-sm mb-1">Upgrade to Pro</h4>
-              <p className="text-xs text-indigo-700 dark:text-indigo-300 mb-3">Get advanced insights</p>
-              <button className="w-full bg-indigo-200 dark:bg-indigo-600 text-indigo-900 dark:text-white text-xs font-semibold py-2 rounded-lg hover:bg-indigo-300 dark:hover:bg-indigo-500 transition-colors">
-                Upgrade
-              </button>
-            </div>
-
-            {/* User info */}
-            {user && (
-              <div className="flex items-center gap-3 px-4 py-3 mb-1">
-                <div className="w-8 h-8 rounded-full bg-indigo-100 dark:bg-indigo-900/50 flex items-center justify-center text-indigo-600 dark:text-indigo-400 font-bold text-xs shrink-0">
-                  {user.username?.charAt(0).toUpperCase()}
-                </div>
-                <div className="min-w-0">
-                  <p className="text-sm font-medium text-gray-900 dark:text-white truncate">{user.username}</p>
-                  <p className="text-xs text-gray-500 truncate">{user.email}</p>
-                </div>
-              </div>
-            )}
-
-            <a href="#" className="flex items-center gap-4 px-4 py-3 rounded-xl text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white transition-all font-medium">
-              <HelpCircle className="w-5 h-5" />
-              Help &amp; Info
-            </a>
-            <button
-              id="sidebar-logout"
-              onClick={handleLogout}
-              className="w-full flex items-center gap-4 px-4 py-3 rounded-xl text-gray-500 hover:text-red-600 dark:text-gray-400 dark:hover:text-red-400 transition-all font-medium"
+        {/* Navigation */}
+        <nav className="p-3 space-y-1" aria-label="Primary Navigation">
+          {navItems.map((item) => (
+            <NavLink
+              key={item.name}
+              to={item.path}
+              end={item.exact}
+              onClick={() => setMobileOpen(false)}
+              className={({ isActive }) =>
+                `flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
+                  isActive
+                    ? 'bg-[#111111] text-white'
+                    : 'text-[#6B7280] hover:text-[#111111] hover:bg-[#F8F8F8]'
+                }`
+              }
             >
-              <LogOut className="w-5 h-5" />
-              Log out
+              <item.icon className="w-4 h-4 shrink-0" />
+              <span>{item.name}</span>
+            </NavLink>
+          ))}
+        </nav>
+      </div>
+
+      {/* User & Sign out */}
+      <div className="p-3 border-t border-[#E5E5E5] space-y-1">
+        {user && (
+          <Link
+            to="/dashboard/settings"
+            onClick={() => setMobileOpen(false)}
+            className="flex items-center gap-3 px-3 py-2.5 rounded-lg hover:bg-[#F8F8F8] transition-colors"
+          >
+            <div className="w-8 h-8 rounded-full bg-[#111111] text-white flex items-center justify-center font-semibold text-xs shrink-0">
+              {user.username?.charAt(0)?.toUpperCase() || 'U'}
+            </div>
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-[#111111] truncate">{user.username}</p>
+              <p className="text-[11px] text-[#6B7280] truncate">{user.email}</p>
+            </div>
+          </Link>
+        )}
+
+        <button
+          id="sidebar-logout"
+          type="button"
+          onClick={handleLogout}
+          className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium text-[#6B7280] hover:text-[#111111] hover:bg-[#F8F8F8] transition-colors"
+        >
+          <LogOut className="w-4 h-4 shrink-0" />
+          <span>Sign out</span>
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-[#FFFFFF] text-[#111111] flex">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:block w-64 border-r border-[#E5E5E5] bg-white shrink-0 sticky top-0 h-screen">
+        {sidebarContent}
+      </aside>
+
+      {/* Mobile Drawer */}
+      {mobileOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div className="fixed inset-0 bg-black/40" onClick={() => setMobileOpen(false)} />
+          <aside className="relative w-64 max-w-[80vw] bg-white border-r border-[#E5E5E5] h-full z-10">
+            {sidebarContent}
+          </aside>
+        </div>
+      )}
+
+      {/* Main Column */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Top Header */}
+        <header className="h-16 border-b border-[#E5E5E5] bg-white px-4 sm:px-8 flex items-center justify-between sticky top-0 z-30">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileOpen(true)}
+              aria-label="Open navigation menu"
+              className="lg:hidden p-2 rounded-lg border border-[#E5E5E5] text-[#111111] hover:bg-[#F8F8F8]"
+            >
+              <Menu className="w-4 h-4" />
             </button>
+            <span className="text-xs font-medium text-[#6B7280] hidden sm:inline">
+              Isolated Tenant Workspace
+            </span>
           </div>
-        </div>
 
-        {/* ── Main Content ── */}
-        <div className="flex-1 overflow-y-auto bg-white dark:bg-gray-900 relative">
-          <div className="absolute top-0 right-0 w-[50%] h-[50%] bg-gradient-to-bl from-indigo-50 to-transparent dark:from-indigo-900/10 pointer-events-none" />
+          <div className="flex items-center gap-3">
+            <Link
+              to="/setup"
+              className="px-3.5 py-1.5 rounded-lg bg-[#111111] text-white text-xs font-medium hover:bg-black/85 transition-colors"
+            >
+              Connect Repository
+            </Link>
+          </div>
+        </header>
+
+        {/* Page Content */}
+        <main className="flex-1 bg-white">
           <Outlet />
-        </div>
-
+        </main>
       </div>
     </div>
   );
